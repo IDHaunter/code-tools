@@ -24,7 +24,7 @@
             Base64 Encoder &amp; Decoder
         </h1>
         <span class="text-xs text-slate-400 bg-slate-800 px-2.5 py-1 rounded-full border border-slate-700">
-            UTF-8 Supported
+            UTF-8 &middot; JWT &middot; X.509
         </span>
     </header>
 
@@ -98,10 +98,17 @@
 
                 <div class="flex flex-wrap justify-between items-center gap-2 mb-2 shrink-0">
                     <label for="base64-input" class="text-sm font-medium text-slate-300">
-                        Base64
+                        Base64 / JWT / Certificate
                     </label>
 
                     <div class="flex flex-wrap items-center gap-2">
+                        <div id="cert-actions" class="hidden items-center gap-2">
+                            <button type="button" onclick="decodeCertificates()" id="cert-btn"
+                                class="text-xs bg-emerald-700 hover:bg-emerald-600 text-white px-2.5 py-1 rounded transition-colors">
+                                Decode Certificate
+                            </button>
+                        </div>
+
                         <div id="jwt-actions" class="hidden items-center gap-2">
                             <button type="button" onclick="extractJwtPart(0)"
                                 class="text-xs bg-violet-700 hover:bg-violet-600 text-white px-2.5 py-1 rounded transition-colors">
@@ -126,7 +133,7 @@
                 </div>
 
                 <textarea id="base64-input"
-                    placeholder="Type or paste Base64 / JWT here..."
+                    placeholder="Type or paste Base64, JWT, or PEM certificate(s) / JSON containing them here..."
                     spellcheck="false"
                     class="flex-1 w-full bg-slate-900 border border-slate-700 rounded-lg p-3 text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent resize-none font-mono text-sm"></textarea>
 
@@ -148,6 +155,8 @@
         const base64ErrorEl = document.getElementById('base64-error');
         const jsonActionsEl = document.getElementById('json-actions');
         const jwtActionsEl = document.getElementById('jwt-actions');
+        const certActionsEl = document.getElementById('cert-actions');
+        const certBtnEl = document.getElementById('cert-btn');
 
         // Encode UTF-8 text as standard Base64.
         function utf8ToBase64(str) {
@@ -253,6 +262,544 @@
             }
         }
 
+        // ------------------------------------------------------------------
+        // X.509 certificate decoding (minimal ASN.1 / DER parser, offline)
+        // ------------------------------------------------------------------
+
+        const DN_ATTRS = {
+            '2.5.4.3': 'CN', '2.5.4.4': 'SN', '2.5.4.5': 'serialNumber',
+            '2.5.4.6': 'C', '2.5.4.7': 'L', '2.5.4.8': 'ST', '2.5.4.9': 'street',
+            '2.5.4.10': 'O', '2.5.4.11': 'OU', '2.5.4.12': 'title',
+            '2.5.4.17': 'postalCode', '2.5.4.42': 'GN',
+            '2.5.4.97': 'organizationIdentifier',
+            '1.2.840.113549.1.9.1': 'emailAddress',
+            '0.9.2342.19200300.100.1.1': 'UID',
+            '0.9.2342.19200300.100.1.25': 'DC'
+        };
+
+        const SIG_ALGS = {
+            '1.2.840.113549.1.1.5': 'sha1WithRSAEncryption',
+            '1.2.840.113549.1.1.10': 'RSASSA-PSS',
+            '1.2.840.113549.1.1.11': 'sha256WithRSAEncryption',
+            '1.2.840.113549.1.1.12': 'sha384WithRSAEncryption',
+            '1.2.840.113549.1.1.13': 'sha512WithRSAEncryption',
+            '1.2.840.10045.4.3.2': 'ecdsa-with-SHA256',
+            '1.2.840.10045.4.3.3': 'ecdsa-with-SHA384',
+            '1.2.840.10045.4.3.4': 'ecdsa-with-SHA512',
+            '1.3.101.112': 'Ed25519',
+            '1.3.101.113': 'Ed448'
+        };
+
+        const EC_CURVES = {
+            '1.2.840.10045.3.1.7': 'P-256',
+            '1.3.132.0.34': 'P-384',
+            '1.3.132.0.35': 'P-521'
+        };
+
+        const EKU_NAMES = {
+            '1.3.6.1.5.5.7.3.1': 'serverAuth',
+            '1.3.6.1.5.5.7.3.2': 'clientAuth',
+            '1.3.6.1.5.5.7.3.3': 'codeSigning',
+            '1.3.6.1.5.5.7.3.4': 'emailProtection',
+            '1.3.6.1.5.5.7.3.8': 'timeStamping',
+            '1.3.6.1.5.5.7.3.9': 'OCSPSigning'
+        };
+
+        const KEY_USAGE_BITS = [
+            'digitalSignature', 'nonRepudiation', 'keyEncipherment',
+            'dataEncipherment', 'keyAgreement', 'keyCertSign', 'cRLSign',
+            'encipherOnly', 'decipherOnly'
+        ];
+
+        const AIA_METHODS = {
+            '1.3.6.1.5.5.7.48.1': 'OCSP',
+            '1.3.6.1.5.5.7.48.2': 'CA Issuers'
+        };
+
+        // Read one DER TLV (tag-length-value) starting at pos.
+        function readTlv(bytes, pos) {
+            if (pos >= bytes.length) {
+                throw new Error('Unexpected end of DER data');
+            }
+
+            const tag = bytes[pos];
+            let p = pos + 1;
+
+            // Multi-byte tag numbers (rare in certificates).
+            if ((tag & 0x1f) === 0x1f) {
+                while (bytes[p] & 0x80) p++;
+                p++;
+            }
+
+            let len = bytes[p++];
+
+            if (len & 0x80) {
+                const n = len & 0x7f;
+
+                if (n === 0 || n > 4) {
+                    throw new Error('Unsupported DER length encoding');
+                }
+
+                len = 0;
+                for (let i = 0; i < n; i++) {
+                    len = len * 256 + bytes[p++];
+                }
+            }
+
+            const end = p + len;
+
+            if (end > bytes.length) {
+                throw new Error('DER length exceeds available data');
+            }
+
+            return { tag, cs: p, end, bytes };
+        }
+
+        function derChildren(node) {
+            const out = [];
+            let p = node.cs;
+
+            while (p < node.end) {
+                const child = readTlv(node.bytes, p);
+                out.push(child);
+                p = child.end;
+            }
+
+            return out;
+        }
+
+        function derContent(node) {
+            return node.bytes.subarray(node.cs, node.end);
+        }
+
+        function bytesToHex(bytes, sep = ':') {
+            return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(sep);
+        }
+
+        function latin1(bytes) {
+            let s = '';
+            for (const b of bytes) s += String.fromCharCode(b);
+            return s;
+        }
+
+        function decodeOid(node) {
+            const arcs = [];
+            let value = 0n;
+            let first = true;
+
+            for (const byte of derContent(node)) {
+                value = (value << 7n) | BigInt(byte & 0x7f);
+
+                if (!(byte & 0x80)) {
+                    if (first) {
+                        if (value < 40n) arcs.push(0n, value);
+                        else if (value < 80n) arcs.push(1n, value - 40n);
+                        else arcs.push(2n, value - 80n);
+                        first = false;
+                    } else {
+                        arcs.push(value);
+                    }
+                    value = 0n;
+                }
+            }
+
+            return arcs.join('.');
+        }
+
+        function decodeAsn1String(node) {
+            const c = derContent(node);
+
+            switch (node.tag) {
+                case 0x0c: // UTF8String
+                    return new TextDecoder('utf-8').decode(c);
+                case 0x1e: { // BMPString (UTF-16BE)
+                    let s = '';
+                    for (let i = 0; i + 1 < c.length; i += 2) {
+                        s += String.fromCharCode((c[i] << 8) | c[i + 1]);
+                    }
+                    return s;
+                }
+                case 0x1c: { // UniversalString (UTF-32BE)
+                    let s = '';
+                    for (let i = 0; i + 3 < c.length; i += 4) {
+                        s += String.fromCodePoint(
+                            ((c[i] << 24) | (c[i + 1] << 16) | (c[i + 2] << 8) | c[i + 3]) >>> 0
+                        );
+                    }
+                    return s;
+                }
+                default: // PrintableString, IA5String, T61String, ...
+                    return latin1(c);
+            }
+        }
+
+        function decodeTime(node) {
+            const s = latin1(derContent(node));
+            let year;
+            let rest;
+
+            if (node.tag === 0x17) { // UTCTime: YYMMDDHHMMSSZ
+                const yy = Number(s.slice(0, 2));
+                year = yy < 50 ? 2000 + yy : 1900 + yy;
+                rest = s.slice(2);
+            } else { // GeneralizedTime: YYYYMMDDHHMMSSZ
+                year = Number(s.slice(0, 4));
+                rest = s.slice(4);
+            }
+
+            const [month, day, hour, minute] = [0, 2, 4, 6].map(i => Number(rest.slice(i, i + 2)));
+            const second = Number(rest.slice(8, 10) || 0);
+
+            return new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+        }
+
+        // Escape a DN attribute value per RFC 2253.
+        function escapeDnValue(value) {
+            let s = value.replace(/([,+"\\<>;])/g, '\\$1');
+            if (/^[ #]/.test(s)) s = '\\' + s;
+            if (/ $/.test(s)) s = s.slice(0, -1) + '\\ ';
+            return s;
+        }
+
+        function decodeName(node) {
+            const rdns = derChildren(node).map(set =>
+                derChildren(set).map(atv => {
+                    const [oidNode, valueNode] = derChildren(atv);
+                    const oid = decodeOid(oidNode);
+                    return { key: DN_ATTRS[oid] || oid, value: decodeAsn1String(valueNode) };
+                })
+            );
+
+            return {
+                // RFC 2253 / openssl -nameopt RFC2253: most specific (CN) first.
+                rfc2253: rdns.slice().reverse()
+                    .map(rdn => rdn.map(a => `${a.key}=${escapeDnValue(a.value)}`).join('+'))
+                    .join(','),
+                // Certificate order (C first), like openssl -nameopt oneline.
+                oneline: rdns
+                    .map(rdn => rdn.map(a => `${a.key}=${a.value}`).join(' + '))
+                    .join(', ')
+            };
+        }
+
+        function formatIp(bytes) {
+            if (bytes.length === 4) {
+                return Array.from(bytes).join('.');
+            }
+
+            const groups = [];
+            for (let i = 0; i + 1 < bytes.length; i += 2) {
+                groups.push(((bytes[i] << 8) | bytes[i + 1]).toString(16));
+            }
+            return groups.join(':');
+        }
+
+        function decodeGeneralName(gn) {
+            const c = derContent(gn);
+
+            switch (gn.tag & 0x1f) {
+                case 1: return 'email:' + latin1(c);
+                case 2: return 'DNS:' + latin1(c);
+                case 4: return 'DirName:' + decodeName(readTlv(c, 0)).rfc2253;
+                case 6: return 'URI:' + latin1(c);
+                case 7: return 'IP:' + formatIp(c);
+                case 8: return 'RID:' + decodeOid(gn);
+                default: return `otherName[${gn.tag & 0x1f}]`;
+            }
+        }
+
+        function collectUris(node, out = []) {
+            if (node.tag === 0x86) {
+                out.push(latin1(derContent(node)));
+            } else if (node.tag & 0x20) { // constructed
+                for (const child of derChildren(node)) collectUris(child, out);
+            }
+            return out;
+        }
+
+        function describePublicKey(spki) {
+            const [algSeq, bitString] = derChildren(spki);
+            const [algOidNode, params] = derChildren(algSeq);
+            const algOid = decodeOid(algOidNode);
+
+            if (algOid === '1.2.840.113549.1.1.1') {
+                // BIT STRING: first byte = unused bits, then RSAPublicKey SEQUENCE.
+                const keySeq = readTlv(derContent(bitString).subarray(1), 0);
+                const [modulus] = derChildren(keySeq);
+                const m = derContent(modulus);
+                let i = 0;
+                while (i < m.length - 1 && m[i] === 0) i++;
+                const bits = (m.length - i) * 8 - (Math.clz32(m[i]) - 24);
+                return `RSA ${bits} bit`;
+            }
+
+            if (algOid === '1.2.840.10045.2.1') {
+                const curveOid = params && params.tag === 0x06 ? decodeOid(params) : null;
+                return `EC ${EC_CURVES[curveOid] || curveOid || 'unknown curve'}`;
+            }
+
+            if (algOid === '1.3.101.112') return 'Ed25519';
+            if (algOid === '1.3.101.113') return 'Ed448';
+
+            return algOid;
+        }
+
+        function decodeExtension(oid, value, result) {
+            const ext = result.extensions;
+
+            switch (oid) {
+                case '2.5.29.17': { // subjectAltName
+                    const names = derChildren(value).map(decodeGeneralName);
+                    ext.subject_alt_names = names;
+                    const spiffe = names.find(n => n.startsWith('URI:spiffe://'));
+                    if (spiffe) result.spiffe_id = spiffe.slice(4);
+                    break;
+                }
+                case '2.5.29.15': { // keyUsage
+                    const c = derContent(value).subarray(1);
+                    ext.key_usage = KEY_USAGE_BITS.filter((_, i) =>
+                        i < c.length * 8 && (c[i >> 3] & (0x80 >> (i & 7)))
+                    );
+                    break;
+                }
+                case '2.5.29.37': // extKeyUsage
+                    ext.extended_key_usage = derChildren(value).map(o => {
+                        const id = decodeOid(o);
+                        return EKU_NAMES[id] || id;
+                    });
+                    break;
+                case '2.5.29.19': { // basicConstraints
+                    const bc = { ca: false };
+                    for (const k of derChildren(value)) {
+                        if (k.tag === 0x01) bc.ca = derContent(k)[0] !== 0;
+                        if (k.tag === 0x02) bc.path_len = Number(BigInt('0x' + bytesToHex(derContent(k), '')));
+                    }
+                    ext.basic_constraints = bc;
+                    result.is_ca = bc.ca;
+                    break;
+                }
+                case '2.5.29.14': // subjectKeyIdentifier
+                    ext.subject_key_id = bytesToHex(derContent(value)).toUpperCase();
+                    break;
+                case '2.5.29.35': { // authorityKeyIdentifier
+                    const keyId = derChildren(value).find(k => k.tag === 0x80);
+                    if (keyId) ext.authority_key_id = bytesToHex(derContent(keyId)).toUpperCase();
+                    break;
+                }
+                case '2.5.29.31': // cRLDistributionPoints
+                    ext.crl_distribution_points = collectUris(value);
+                    break;
+                case '1.3.6.1.5.5.7.1.1': // authorityInfoAccess
+                    ext.authority_info_access = derChildren(value).map(ad => {
+                        const [method, location] = derChildren(ad);
+                        const id = decodeOid(method);
+                        return `${AIA_METHODS[id] || id} - ${decodeGeneralName(location)}`;
+                    });
+                    break;
+                case '2.5.29.32': // certificatePolicies
+                    ext.certificate_policies = derChildren(value).map(pi => decodeOid(derChildren(pi)[0]));
+                    break;
+                default:
+                    ext[oid] = '(not decoded)';
+            }
+        }
+
+        function validityStatus(notBefore, notAfter) {
+            const now = Date.now();
+
+            if (now < notBefore.getTime()) return 'NOT YET VALID';
+            if (now > notAfter.getTime()) return 'EXPIRED';
+
+            const hoursLeft = (notAfter.getTime() - now) / 3600000;
+            return hoursLeft >= 48
+                ? `valid (${Math.floor(hoursLeft / 24)} days left)`
+                : `valid (${Math.floor(hoursLeft)} hours left)`;
+        }
+
+        function isoDate(d) {
+            return d.toISOString().replace('.000Z', 'Z');
+        }
+
+        async function digestHex(algorithm, bytes) {
+            if (!globalThis.crypto || !crypto.subtle) return null;
+            const hash = await crypto.subtle.digest(algorithm, bytes);
+            return bytesToHex(new Uint8Array(hash)).toUpperCase();
+        }
+
+        async function parseCertificate(der) {
+            const cert = readTlv(der, 0);
+
+            if (cert.tag !== 0x30) {
+                throw new Error('Not a DER SEQUENCE');
+            }
+
+            const [tbs, sigAlgSeq] = derChildren(cert);
+            const fields = derChildren(tbs);
+            let i = 0;
+            let version = 1;
+
+            if (fields[0].tag === 0xa0) {
+                version = derContent(derChildren(fields[0])[0])[0] + 1;
+                i++;
+            }
+
+            let serialBytes = derContent(fields[i++]);
+            if (serialBytes.length > 1 && serialBytes[0] === 0) {
+                serialBytes = serialBytes.subarray(1);
+            }
+
+            i++; // inner signature algorithm (duplicate of outer)
+            const issuer = decodeName(fields[i++]);
+            const [nbNode, naNode] = derChildren(fields[i++]);
+            const subject = decodeName(fields[i++]);
+            const spki = fields[i++];
+
+            const notBefore = decodeTime(nbNode);
+            const notAfter = decodeTime(naNode);
+            const sigOid = decodeOid(derChildren(sigAlgSeq)[0]);
+
+            const result = {
+                subject: subject.rfc2253,
+                issuer: issuer.rfc2253,
+                subject_oneline: subject.oneline,
+                issuer_oneline: issuer.oneline,
+                spiffe_id: undefined,
+                validity: {
+                    not_before: isoDate(notBefore),
+                    not_after: isoDate(notAfter),
+                    status: validityStatus(notBefore, notAfter)
+                },
+                serial_number: bytesToHex(serialBytes),
+                version,
+                public_key: describePublicKey(spki),
+                signature_algorithm: SIG_ALGS[sigOid] || sigOid,
+                self_signed: subject.rfc2253 === issuer.rfc2253,
+                is_ca: false,
+                extensions: {},
+                critical_extensions: [],
+                fingerprints: {}
+            };
+
+            const extWrapper = fields.slice(i).find(f => f.tag === 0xa3);
+            const extensions = extWrapper ? derChildren(derChildren(extWrapper)[0]) : [];
+
+            for (const e of extensions) {
+                const parts = derChildren(e);
+                const oid = decodeOid(parts[0]);
+                const critical = parts.length === 3 && derContent(parts[1])[0] !== 0;
+                const value = readTlv(derContent(parts[parts.length - 1]), 0);
+
+                if (critical) result.critical_extensions.push(oid);
+
+                try {
+                    decodeExtension(oid, value, result);
+                } catch (err) {
+                    result.extensions[oid] = 'unable to decode: ' + err.message;
+                }
+            }
+
+            result.fingerprints.sha256 = await digestHex('SHA-256', der);
+            result.fingerprints.sha1 = await digestHex('SHA-1', der);
+
+            if (!result.critical_extensions.length) delete result.critical_extensions;
+
+            return result;
+        }
+
+        function base64ToBytes(b64) {
+            return Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+        }
+
+        // Find certificates in: PEM block(s), JSON with escaped "\n" (e.g. the
+        // /admin/ztis/cert response), raw Base64 DER, or Base64-encoded PEM
+        // (e.g. a Kubernetes secret value). Returns Base64 DER strings.
+        function extractCertificates(value) {
+            if (!value || !value.trim()) return [];
+
+            const text = value
+                .replace(/\\r/g, '')
+                .replace(/\\n/g, '\n')
+                .replace(/\\\//g, '/');
+
+            const blocks = [...text.matchAll(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/g)]
+                .map(m => m[1].replace(/[^A-Za-z0-9+/=]/g, ''));
+
+            if (blocks.length) return blocks;
+
+            const compact = value.replace(/\s/g, '');
+
+            if (/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+                if (compact.startsWith('MII')) return [compact];
+
+                if (compact.startsWith('LS0tLS1CRUdJTi')) { // "-----BEGIN"
+                    try {
+                        return extractCertificates(base64ToUtf8(compact));
+                    } catch {
+                        return [];
+                    }
+                }
+            }
+
+            return [];
+        }
+
+        function certificateRole(cert) {
+            if (cert.self_signed) return 'root CA (self-signed)';
+            if (cert.is_ca) return 'intermediate CA';
+            return 'leaf (end-entity)';
+        }
+
+        async function decodeCertificates() {
+            base64ErrorEl.textContent = '';
+            textErrorEl.textContent = '';
+
+            const blocks = extractCertificates(base64El.value);
+
+            if (!blocks.length) {
+                base64ErrorEl.textContent = 'No X.509 certificate found.';
+                return;
+            }
+
+            const certs = [];
+
+            for (const b64 of blocks) {
+                try {
+                    const cert = await parseCertificate(base64ToBytes(b64));
+                    certs.push({ role: certificateRole(cert), ...cert });
+                } catch (err) {
+                    certs.push({ error: 'Failed to parse certificate: ' + err.message });
+                }
+            }
+
+            let result;
+
+            if (certs.length === 1) {
+                result = certs[0];
+            } else {
+                const chain = certs.map((cert, index) => {
+                    const next = certs[index + 1];
+                    const entry = { index, ...cert };
+                    if (next && !cert.error && !next.error) {
+                        entry.issued_by_next = cert.issuer === next.subject;
+                    }
+                    return entry;
+                });
+
+                result = {
+                    certificate_count: certs.length,
+                    chain_order_ok: chain.every(c => c.issued_by_next !== false),
+                    certificates: chain
+                };
+            }
+
+            textEl.value = JSON.stringify(result, null, 2);
+            updateActions();
+
+            if (certs.some(c => c.error)) {
+                base64ErrorEl.textContent = 'Some certificates could not be parsed.';
+            }
+        }
+
         // Update contextual actions whenever the inputs change.
         function updateActions() {
             const validJson = isValidJson(textEl.value);
@@ -262,6 +809,13 @@
             const jwtParts = getJwtParts(base64El.value);
             jwtActionsEl.classList.toggle('hidden', !jwtParts);
             jwtActionsEl.classList.toggle('flex', !!jwtParts);
+
+            const certCount = extractCertificates(base64El.value).length;
+            certActionsEl.classList.toggle('hidden', !certCount);
+            certActionsEl.classList.toggle('flex', !!certCount);
+            certBtnEl.textContent = certCount > 1
+                ? `Decode ${certCount} Certificates`
+                : 'Decode Certificate';
         }
 
         // Minify or pretty-print valid JSON.
@@ -313,10 +867,24 @@
             base64ErrorEl.textContent = '';
             textErrorEl.textContent = '';
 
+            const value = base64El.value.trim();
+
+            // PEM text is not Base64 as a whole: route it to the certificate decoder.
+            if (value.includes('-----BEGIN CERTIFICATE-----')) {
+                decodeCertificates();
+                return;
+            }
+
             try {
-                textEl.value = base64ToUtf8(base64El.value.trim());
+                textEl.value = base64ToUtf8(value);
                 updateActions();
             } catch {
+                // Raw DER is binary (not UTF-8): try it as a certificate.
+                if (extractCertificates(value).length) {
+                    decodeCertificates();
+                    return;
+                }
+
                 base64ErrorEl.textContent =
                     'Invalid Base64 format for decoding.';
             }
